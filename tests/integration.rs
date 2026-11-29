@@ -1059,8 +1059,8 @@ async fn a_wide_search_tree_is_refused_before_the_search_lane() {
     assert_eq!(state.block_stats.get("search_tree_over_budget").map(|v| *v), Some(1));
 }
 
-/// Issue #58. A hash search with a type filter names one file and the filter
-/// applies to it; a search whose every word is unknown, sent with a type
+/// Issues #58 and #61. A hash search with a type filter names one file, and
+/// the filter does not hide it; a search whose every word is unknown, sent with a type
 /// filter, returns nothing instead of the best-sourced files of that type.
 #[tokio::test]
 async fn type_filters_neither_hide_a_hash_nor_turn_into_a_whole_index_scan() {
@@ -1101,7 +1101,8 @@ async fn type_filters_neither_hide_a_hash_nor_turn_into_a_whole_index_scan() {
     };
     let h = "58585858585858585858585858585858";
     assert_eq!(with_type(&format!("ed2k::{h}"), "Audio"), vec![[0x58; 16]]);
-    assert!(with_type(&format!("ed2k::{h}"), "Video").is_empty(), "the filter applies to the file");
+    // Issue #61: a hash search ignores the type, as every other filter.
+    assert_eq!(with_type(&format!("ed2k::{h}"), "Video"), vec![[0x58; 16]]);
     // Every word unknown: nothing, not twenty films.
     assert!(with_type("zzqnope qqznope", "Video").is_empty());
     // A known word is still found with its filter.
@@ -1149,4 +1150,321 @@ async fn a_quoted_phrase_finds_its_files() {
     assert_eq!(run(r#"song "quiet river""#), vec![[0x90; 16]]);
     // Without quotes: every file with both words.
     assert_eq!(run("quiet river").len(), 4);
+}
+
+/// Issue #62: `OP_CALLBACK_FAIL` in reply to `OP_IPV6_CALLBACK_REQUEST` (`0x64`)
+/// carries `<target LowID 4><reason 1>` (including `RateLimited = 8` when the
+/// per-session relay allowance is exhausted), and withdrawing IPv6 via
+/// `OP_IPV6_UPDATE` clears the session's callback opt-in.
+#[tokio::test]
+async fn ipv6_callback_fail_carries_target_and_reason() {
+    use ed2k_server::proto::tags::write_tag_list;
+    use ed2k_server::proto::{Tag, TagValue};
+    use ed2k_server::server::callback::Ipv6CallbackRefusal;
+    use std::net::Ipv6Addr;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let mut cfg = test_config(port);
+    cfg.network.ipv6_publish_sources = true;
+    cfg.network.ipv6_probe = true;
+    cfg.network.ipv6_callback = true;
+    cfg.network.login_timeout_ms = 50;
+    cfg.admission.session_relay_burst = 1;
+    cfg.admission.session_relay_per_second = 1;
+    let cfg = Arc::new(cfg);
+    let state = Arc::new(ServerState::new(Arc::new(ContentFilter::new()), Arc::clone(&cfg)));
+    state
+        .ipv6_route
+        .store(true, std::sync::atomic::Ordering::Relaxed);
+
+    let cfg_t = Arc::clone(&cfg);
+    let state_t = Arc::clone(&state);
+    tokio::spawn(async move {
+        loop {
+            let (stream, peer) = match listener.accept().await {
+                Ok(x) => x,
+                Err(_) => break,
+            };
+            let cfg = Arc::clone(&cfg_t);
+            let state = Arc::clone(&state_t);
+            tokio::spawn(async move {
+                let _ = handle_connection(cfg, state, CryptStream::plain(stream), peer).await;
+            });
+        }
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+
+    let build_v6_login = |user_hash: [u8; 16], listen_port: u16, nick: &str, v6: Ipv6Addr| {
+        let mut p = BytesMut::new();
+        p.put_slice(&user_hash);
+        p.put_u32_le(0);
+        p.put_u16_le(listen_port);
+        let tags = vec![
+            Tag::byte(CT_NAME, TagValue::String(nick.to_string())),
+            Tag::byte(
+                CT_SERVER_FLAGS,
+                TagValue::U32(CAPABLE_NEWTAGS | CAPABLE_UNICODE | CAPABLE_LARGEFILES | CAPABLE_ZLIB),
+            ),
+            Tag::byte(0xAE, TagValue::Hash16(v6.octets())),
+        ];
+        write_tag_list(&mut p, &tags);
+        p.to_vec()
+    };
+
+    let req_hash = [0xD1u8; 16];
+    let req_v6: Ipv6Addr = "2001:db8::d1".parse().unwrap();
+    let stream = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+    let mut framed = Framed::new(stream, Ed2kCodec::new(1_000_000));
+    framed
+        .send(Frame::new(
+            OP_LOGINREQUEST,
+            build_v6_login(req_hash, 4011, "req", req_v6),
+        ))
+        .await
+        .unwrap();
+    // Wait for the login IPv6 dial-back to finish and drain the resulting
+    // OP_SERVERIDENT (plus welcome frames) so it cannot race the test below.
+    for _ in 0..100 {
+        if state
+            .ipv6_probe
+            .get(&req_hash)
+            .is_some_and(|p| p.verdict.is_some())
+        {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    while let Ok(Some(Ok(_))) =
+        tokio::time::timeout(std::time::Duration::from_millis(100), framed.next()).await
+    {}
+
+    // Mark requester's IPv6 dial-back as verified and register a non-opted-in target.
+    state.ipv6_probe.insert(
+        req_hash,
+        ed2k_server::server::ipv6_probe::Probe {
+            addr: req_v6,
+            port: 4011,
+            verdict: Some(true),
+            at: std::time::Instant::now(),
+            dials: 1,
+            gen: 1,
+        },
+    );
+    let tgt_hash = [0xD2u8; 16];
+    state.register_synthetic_client(
+        tgt_hash,
+        777,
+        std::net::IpAddr::V4(std::net::Ipv4Addr::new(10, 0, 0, 2)),
+        "tgt".into(),
+        "??".into(),
+        "test".into(),
+        0,
+    );
+    state.clients.get_mut(&tgt_hash).unwrap().ipv6_capable = true;
+
+    // 1. Target not opted in -> 0x36 with <target_id 4 LE><TargetNotOptedIn = 6>.
+    framed
+        .send(Frame::new(OP_IPV6_CALLBACK_REQUEST, 777u32.to_le_bytes().to_vec()))
+        .await
+        .unwrap();
+    let reply = tokio::time::timeout(std::time::Duration::from_secs(2), framed.next())
+        .await
+        .expect("timeout waiting for OP_CALLBACK_FAIL")
+        .unwrap()
+        .unwrap();
+    assert_eq!(reply.opcode, OP_CALLBACK_FAIL);
+    assert_eq!(
+        reply.payload,
+        [777u32.to_le_bytes().as_slice(), &[Ipv6CallbackRefusal::TargetNotOptedIn.code()]].concat()
+    );
+
+    // 2. Second request immediately exceeds session_relay_burst = 1 -> RateLimited = 8.
+    framed
+        .send(Frame::new(OP_IPV6_CALLBACK_REQUEST, 888u32.to_le_bytes().to_vec()))
+        .await
+        .unwrap();
+    let reply2 = tokio::time::timeout(std::time::Duration::from_secs(2), framed.next())
+        .await
+        .expect("timeout waiting for rate-limited OP_CALLBACK_FAIL")
+        .unwrap()
+        .unwrap();
+    assert_eq!(reply2.opcode, OP_CALLBACK_FAIL);
+    assert_eq!(
+        reply2.payload,
+        [888u32.to_le_bytes().as_slice(), &[Ipv6CallbackRefusal::RateLimited.code()]].concat()
+    );
+    assert_eq!(
+        state
+            .block_stats
+            .get("ipv6_callback_refused_rate_limited")
+            .map(|v| *v),
+        Some(1)
+    );
+
+    // 3. Opt in, then withdraw IPv6 via OP_IPV6_UPDATE -> opt-in is cleared.
+    framed
+        .send(Frame::new(OP_IPV6_CALLBACK_OPTIN, vec![0x01]))
+        .await
+        .unwrap();
+    for _ in 0..50 {
+        if state.ipv6_callback_optin.contains(&req_hash) {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    assert!(state.ipv6_callback_optin.contains(&req_hash));
+
+    framed
+        .send(Frame::new(OP_IPV6_UPDATE, vec![0u8; 16]))
+        .await
+        .unwrap();
+    for _ in 0..50 {
+        if !state.ipv6_callback_optin.contains(&req_hash) {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    assert!(!state.ipv6_callback_optin.contains(&req_hash));
+}
+
+/// Issue #63: `OP_CALLBACK_FAIL` in reply to classic `OP_CALLBACKREQUEST`
+/// (`0x1C`) also carries `<target LowID 4><reason 1>` (here `RateLimited = 8`
+/// when the per-session relay allowance is exhausted), without bumping IPv6
+/// callback refusal counters.
+#[tokio::test]
+async fn classic_callback_rate_limit_fail_carries_target_and_reason() {
+    use ed2k_server::server::callback::Ipv6CallbackRefusal;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let mut cfg = test_config(port);
+    cfg.admission.session_relay_burst = 1;
+    cfg.admission.session_relay_per_second = 1;
+    let cfg = Arc::new(cfg);
+    let state = Arc::new(ServerState::new(Arc::new(ContentFilter::new()), Arc::clone(&cfg)));
+
+    let cfg_t = Arc::clone(&cfg);
+    let state_t = Arc::clone(&state);
+    tokio::spawn(async move {
+        loop {
+            let (stream, peer) = match listener.accept().await {
+                Ok(x) => x,
+                Err(_) => break,
+            };
+            let cfg = Arc::clone(&cfg_t);
+            let state = Arc::clone(&state_t);
+            tokio::spawn(async move {
+                let _ = handle_connection(cfg, state, CryptStream::plain(stream), peer).await;
+            });
+        }
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+
+    let stream = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+    let mut framed = Framed::new(stream, Ed2kCodec::new(1_000_000));
+    framed
+        .send(Frame::new(
+            OP_LOGINREQUEST,
+            build_login([0xE1; 16], 4021, "classic-cb"),
+        ))
+        .await
+        .unwrap();
+    while let Ok(Some(Ok(_))) =
+        tokio::time::timeout(std::time::Duration::from_millis(200), framed.next()).await
+    {}
+
+    // First 0x1C uses the single burst token; second immediately hits RateLimited (8).
+    framed
+        .send(Frame::new(OP_CALLBACKREQUEST, 0x0000_0444u32.to_le_bytes().to_vec()))
+        .await
+        .unwrap();
+    framed
+        .send(Frame::new(OP_CALLBACKREQUEST, 0x0000_0555u32.to_le_bytes().to_vec()))
+        .await
+        .unwrap();
+    let reply = tokio::time::timeout(std::time::Duration::from_secs(2), framed.next())
+        .await
+        .expect("timeout waiting for OP_CALLBACK_FAIL")
+        .unwrap()
+        .unwrap();
+    assert_eq!(reply.opcode, OP_CALLBACK_FAIL);
+    assert_eq!(
+        reply.payload,
+        [
+            0x0000_0555u32.to_le_bytes().as_slice(),
+            &[Ipv6CallbackRefusal::RateLimited.code()],
+        ]
+        .concat()
+    );
+    assert_eq!(
+        state
+            .block_stats
+            .get("ipv6_callback_refused_rate_limited")
+            .map(|v| *v),
+        None
+    );
+}
+
+/// Issues #64 and #65: when a duplicate login replaces a live session over TCP,
+/// the retired LowID stops resolving immediately (even while the old socket is
+/// still open), stale `natt_udp_ports` and Lugdunum UDP delivery freshness are
+/// cleared, and closing the displaced socket leaves the replacement intact.
+#[tokio::test]
+async fn duplicate_login_resets_retired_lowid_and_stale_natt_udp_port() {
+    let (port, state) = spawn_test_server().await;
+    let uh = [0x64u8; 16];
+
+    // 1. First session logs in over TCP.
+    let s1 = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+    let mut f1 = Framed::new(s1, Ed2kCodec::new(1_000_000));
+    f1.send(Frame::new(OP_LOGINREQUEST, build_login(uh, 4031, "first")))
+        .await
+        .unwrap();
+    while let Ok(Some(Ok(_))) =
+        tokio::time::timeout(std::time::Duration::from_millis(200), f1.next()).await
+    {}
+    let id1 = state.clients.get(&uh).unwrap().assigned_id;
+    assert!(state.client_by_assigned_id(id1).is_some());
+
+    // Populate stale NAT-T UDP port and Lugdunum UDP freshness for session 1.
+    state
+        .natt_udp_ports
+        .insert(uh, (40001, std::time::Instant::now()));
+    let _ = ed2k_server::server::lugdunum_natt::handle_request(
+        &state,
+        &[id1.to_le_bytes(), id1.to_le_bytes()].concat(),
+        "127.0.0.1:40001".parse().unwrap(),
+        Some((1, 1)),
+        port + 4,
+    );
+
+    // 2. Second login with the same user_hash arrives while socket 1 is open.
+    let s2 = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+    let mut f2 = Framed::new(s2, Ed2kCodec::new(1_000_000));
+    f2.send(Frame::new(OP_LOGINREQUEST, build_login(uh, 4032, "second")))
+        .await
+        .unwrap();
+    while let Ok(Some(Ok(_))) =
+        tokio::time::timeout(std::time::Duration::from_millis(200), f2.next()).await
+    {}
+    let id2 = state.clients.get(&uh).unwrap().assigned_id;
+    assert_ne!(id1, id2);
+
+    // Immediately — before socket 1 closes — retired id1 must not resolve,
+    // stale natt_udp_ports is gone, and Lugdunum UDP delivery is invalidated.
+    assert!(state.client_by_assigned_id(id1).is_none());
+    assert!(state.client_id_index.get(&id1).is_none());
+    assert_eq!(state.client_by_assigned_id(id2).unwrap().assigned_id, id2);
+    assert!(state.natt_udp_ports.get(&uh).is_none());
+    assert_eq!(
+        state.lugdunum_natt_seen.get(&uh).map(|s| s.udp_fresh),
+        Some(false)
+    );
+
+    // 3. Closing socket 1 cleans up old task without breaking session 2.
+    drop(f1);
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    assert_eq!(state.client_by_assigned_id(id2).unwrap().assigned_id, id2);
+    assert!(state.client_by_assigned_id(id1).is_none());
 }

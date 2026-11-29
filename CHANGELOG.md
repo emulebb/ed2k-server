@@ -2,6 +2,135 @@
 
 Earlier releases are described in their release commit messages.
 
+## 0.9.90
+
+### Session replacement, NAT-T state, IPv6 dial-back, and handshake audit (issues #64–#66)
+
+- **Retired LowID lookup (issue #64):** `OP_LOGINREQUEST` replacement now
+  retracts the displaced session's old `assigned_id` immediately on install,
+  and `client_by_assigned_id` verifies that the live session still owns the
+  requested ID, so a retired LowID never resolves to its replacement.
+- **Duplicate login NAT-T reset (issue #65):** session replacement now clears
+  `natt_udp_ports`, `ext_timed_out`, `natt_keepalive_waiters`, and the cached
+  Lugdunum `0xA6` UDP delivery freshness (`lugdunum_natt::clear_endpoint`, also
+  cleared on `end_session`) after installing the new `ClientHandle`.
+- **IPv6 dial-back generation & dial count (issue #66):** `ipv6_probe::Probe`
+  now binds each attempt to `(addr, port, gen)`, so a delayed verdict from a
+  superseded session or different listen port cannot apply to the replacement;
+  skipping a dial because the global probe ceiling is full no longer consumes
+  one of the session's `MAX_DIALS`.
+- **Audit fixes:** rejected `0x9F` NAT-T keepalives no longer refresh
+  `last_activity_ms`, and the TCP obfuscation handshake (`make_stream`) now
+  reads exact DH and ack padding lengths across arbitrary TCP segment splits
+  and paddings up to 254 bytes.
+
+### OP_CALLBACK_FAIL: name the target in classic callback refusals too (issue #63)
+
+`OP_CALLBACK_FAIL` (`0x36`) in reply to classic `OP_CALLBACKREQUEST` (`0x1C`)
+now carries the same `<target LowID 4><reason 1>` payload as `0x64` (`5`
+target gone, `7` target unreachable, `8` relay allowance used up), so a
+requester with several callbacks in flight can match refusals to their target
+at once without waiting for each timeout. Old clients ignore the payload and
+MLDonkey already reads the 4-byte ID there.
+
+### IPv6 callback: a LowID requester called back over IPv6 (issue #62)
+
+The IPv6 twin of the classic server callback, for the one pair that had
+only the IPv4 hole punch: a LowID source whose IPv6 takes no inbound
+connections and a LowID requester whose IPv6 does. The rule throughout is
+that nothing new goes to a client that has not announced the extension.
+
+- `OP_SERVERIDENT` carries `ST_IPV6_CALLBACK` (`0xAA`, u8, bit 0) to a
+  client that sent `CT_MOD_IP_V6` or came over IPv6, while the server can
+  keep the promise (`ipv6_publish_sources` and an active `ipv6_probe`).
+- The target opts in with `OP_IPV6_CALLBACK_OPTIN` (`0x65`); the server
+  sends `OP_IPV6_CALLBACKREQUESTED` (`0x26`, `<ipv6 16><port 2>` and, when
+  both obfuscate, `<crypt options 1><user hash 16>`) only to a target that
+  has. The opt-in lasts the session.
+- The requester asks with `OP_IPV6_CALLBACK_REQUEST` (`0x64`,
+  `<target LowID 4>`). `0x1C` from a LowID stays ignored.
+- Whenever the server does not forward (target gone or not opted in,
+  requester HighID, requester's IPv6 not dialled back, dial-back off,
+  target unreachable, relay allowance used up) it answers
+  `OP_CALLBACK_FAIL` (`0x36`) with `<target LowID 4><reason 1>` (1–8,
+  matching each `ipv6_callback_refused_*` counter), so a requester with
+  several `0x64` in flight knows which target failed and can try `0x60` at
+  once. Only an IPv6 that passed the dial-back
+  (`ST_IPV6_STATUS` `0x07`) is ever handed to a target. Counters:
+  `ipv6_callback_forwarded`, `ipv6_callback_refused_*`.
+- `OP_FOUNDSOURCES` / `OP_FOUNDSOURCES_OBFU` also include opted-in LowID
+  sources for a LowID requester whose IPv6 passed the dial-back, even when
+  neither side has IPv4 NAT-T; withdrawing IPv6 via `OP_IPV6_UPDATE`
+  clears the session's callback opt-in.
+- New key `network.ipv6_callback` (on, live).
+
+The opcode and tag values (`0x64`, `0x65`, `0xAA`) are this server's
+proposal and are to be agreed with eNode-go (ModderMule/eNode-go#2); `0x26`
+is the one eNode-go already uses.
+
+### Gossip: a server that is also a client can register
+
+JEmuleServer did not get into our peer list. It now registers the way
+Lugdunum and we do (a plain `0xA0 <ip><tcp port><challenge>` to TCP+4,
+then the obfuscated handshake), and answers our `0x96` from its TCP+4 with
+the challenge. But it also logs in to its peers as an eMule client, from the
+same address, to search them for its index, and every path of ours took an
+address seen as a client for an mldonkey client leaking into the list: the
+registration was refused (`gossip_registration_refused`), an `0xA1` it sent
+was dropped, and a login from the address took it out of the list again.
+
+What tells a server from an mldonkey client is the challenge: an mldonkey
+client has no case for an incoming `0x96` (`donkeyUdp.ml`,
+`udp_client_handler`) and never answers one. So:
+
+- `0xA0` from an address that is also a client is probed like any other,
+  and listed only when a `0x97` echoing the challenge comes back from its
+  TCP+4. The answer must now be a server status (challenge, users, files at
+  least), not a bare echo.
+- An address that has answered our `0x96` (or given its key in the
+  obfuscated handshake) is a proven server: a client login from it no
+  longer takes it out of the list, its `0xA1` lists are read, and it is not
+  filtered out of other servers' lists for being a client.
+- Addresses that are clients and have never answered a `0x96` are filtered
+  exactly as before.
+
+### Bots: peer servers are not judged as scanners or hammers
+
+A server in our peer list asks for sources and searches on behalf of its
+own clients; JEmuleServer's source searcher asks for thousands of different
+files once each, exactly what the scanner rule bans (seen: 2 007 files,
+1 827 different, in 57 minutes, banned 24 h). The scanner and hammer rules
+no longer apply to an address in the peer list: the match is counted
+(`bot_rule_peer_exempt`) and written to the ledger (`peer_exempt`). The
+flood and uniform-timing rules still apply.
+
+
+### Search by hash ignores the rest of the query (issue #61)
+
+A search whose first term names a file by its hash (`ed2k::HASH`,
+`ed2k:SIZE:HASH`, an `ed2k://|file|` link, a magnet) is now answered with
+that file alone, whatever else the query holds: other words, size and
+availability filters, and the file type too. Someone who searches by hash
+knows which file they want; 0.9.89 applied the filters to it (issue #58),
+so a file type left selected in the search window hid the very file the
+hash named. This is Lugdunum's rule (eserver 17.15 ignores the extra terms
+and filters but keeps the type). "First" is the whole query or the leftmost
+term of its AND chain, where eMule puts the typed text ahead of the
+filters; a hash further on, or under an OR or a NOT, is an ordinary word.
+The size written inside a link is part of the reference and still has to
+match. The content filter applies as before. Suggested by irwir.
+
+### IPv6 dial-back: a failed address is dialled again when the client repeats it (issue #60)
+
+A failed dial-back stood for the whole session: `OP_IPV6_UPDATE` with the
+same address found the verdict and started nothing, so an address that
+became reachable after the login (an inbound pinhole the router opened
+late through UPnP IGD2, an address that came up after start, a router
+reboot) stayed unpublished until the next login. Now the same address
+after a failure is dialled again, within the session's 4 dials (the 5th is
+skipped, `ipv6_probe_skipped_limit`). An address that passed, or whose dial
+is still running, keeps its state, as before. Reported by got3nks.
+
 ## 0.9.89
 
 Four findings from an audit of 0.9.88 by itlezy, two search fixes, the bot

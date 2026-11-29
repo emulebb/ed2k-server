@@ -7,7 +7,10 @@
 
 use crate::config::Config;
 use crate::proto::{opcodes::*, CryptStream, Ed2kCodec, Frame};
-use crate::server::callback::handle_callback_request;
+use crate::server::callback::{
+    apply_ipv6_callback_optin, build_callback_fail, handle_callback_request,
+    handle_ipv6_callback_request, send_ipv6_callback_refusal, Ipv6CallbackRefusal,
+};
 use crate::server::get_sources::{handle_get_sources, GetSourcesRequest};
 use crate::server::login::{handle_login, LoginRequest};
 /// OFFERFILES batches of up to this many records are handled on the runtime.
@@ -715,6 +718,8 @@ pub(crate) fn end_session(state: &ServerState, c: &ClientHandle) {
         // references it.
         state.client_ipv6.remove(&c.user_hash);
         state.ipv6_probe.remove(&c.user_hash);
+        // And its opt-in to the IPv6 callback (issue #62).
+        state.ipv6_callback_optin.remove(&c.user_hash);
         // Its keepalive port goes too: a reconnect from another address
         // must not be handed out with the old mapping (issue #37).
         state.natt_udp_ports.remove(&c.user_hash);
@@ -722,6 +727,9 @@ pub(crate) fn end_session(state: &ServerState, c: &ClientHandle) {
         state.natt_token.remove(&c.user_hash);
         state.natt_proof_counter.remove(&c.user_hash);
         state.natt_udp_ip.remove(&c.user_hash);
+        state.ext_timed_out.remove(&c.user_hash);
+        state.natt_keepalive_waiters.remove(&c.user_hash);
+        crate::server::lugdunum_natt::clear_endpoint(state, &c.user_hash);
         // Retract the id→user mapping. Guarded inside by user hash.
         state.unindex_client_id(c.assigned_id, &c.user_hash);
         state.remove_sources_of(&c.user_hash);
@@ -732,7 +740,7 @@ pub(crate) fn end_session(state: &ServerState, c: &ClientHandle) {
         // and nothing else. If it holds the same id (a HighID reconnect
         // from the same address), everything belongs to it.
         let live_id = state.clients.get(&c.user_hash).map(|e| e.assigned_id);
-        if live_id.is_some_and(|id| id != c.assigned_id) {
+        if live_id != Some(c.assigned_id) {
             state.unindex_client_id(c.assigned_id, &c.user_hash);
         }
     }
@@ -984,7 +992,12 @@ async fn dispatch(
             match (new_client.ipv6, probe_v6) {
                 (Some(a), Some(_)) => {
                     state.ipv6_probe.remove(&new_client.user_hash);
-                    let _ = crate::server::ipv6_probe::mark_pending(state, new_client.user_hash, a);
+                    let _ = crate::server::ipv6_probe::mark_pending(
+                        state,
+                        new_client.user_hash,
+                        a,
+                        new_client.port,
+                    );
                 }
                 (Some(a), None) => {
                     state.client_ipv6.insert(new_client.user_hash, a);
@@ -995,12 +1008,32 @@ async fn dispatch(
                     state.ipv6_probe.remove(&new_client.user_hash);
                 }
             }
-            // A new session proves its 0x9F handling afresh (issue #39).
+            let prev = state
+                .clients
+                .insert(new_client.user_hash, new_client.clone());
+            // The replaced session (a NAT-dropped connection whose task has not
+            // noticed yet) gives its logged-in slot back now: one user, one
+            // slot, or routine reconnects would fill max_clients with dead
+            // sessions until their sockets time out. Also retract its retired
+            // assigned_id immediately so it stops resolving at once (#64).
+            if let Some(old) = &prev {
+                old.release_slot();
+                if old.assigned_id != new_client.assigned_id {
+                    state.unindex_client_id(old.assigned_id, &old.user_hash);
+                }
+            }
+            // Reset per-session state after installing `new_client` in `clients`
+            // so an in-flight packet for the displaced session cannot repopulate
+            // it before replacement, and before `build_welcome_batch_with` reads
+            // the fresh token (issues #39, #40, #62, #65).
+            state.ipv6_callback_optin.remove(&new_client.user_hash);
+            state.natt_udp_ports.remove(&new_client.user_hash);
             state.natt_keepalive_seen.remove(&new_client.user_hash);
             state.natt_udp_ip.remove(&new_client.user_hash);
-            // And gets a fresh token for its 0x9F (issue #40), if it does
-            // NAT-T; proof counters start again with it.
             state.natt_proof_counter.remove(&new_client.user_hash);
+            state.ext_timed_out.remove(&new_client.user_hash);
+            state.natt_keepalive_waiters.remove(&new_client.user_hash);
+            crate::server::lugdunum_natt::clear_endpoint(state, &new_client.user_hash);
             // The token keys the proof's HMAC, so it comes from the OS
             // random source (issue #57). If that fails the session gets no
             // token: its 0x9F is then accepted from its own address only.
@@ -1014,16 +1047,6 @@ async fn dispatch(
                 None => {
                     state.natt_token.remove(&new_client.user_hash);
                 }
-            }
-            let prev = state
-                .clients
-                .insert(new_client.user_hash, new_client.clone());
-            // The replaced session (a NAT-dropped connection whose task has not
-            // noticed yet) gives its logged-in slot back now: one user, one
-            // slot, or routine reconnects would fill max_clients with dead
-            // sessions until their sockets time out.
-            if let Some(old) = &prev {
-                old.release_slot();
             }
             // Maintain cached lowid count so handle_servstat doesn't do an O(N)
             // iter on every UDP probe (was 2.58% of CPU in v0.9.36 profile).
@@ -1051,9 +1074,13 @@ async fn dispatch(
             // a previous gossip cycle (mldonkey clients advertise themselves
             // to seeds, which propagate them to us as "servers"). This keeps
             // the Clients and Peer servers admin tabs disjoint.
+            // A proven server is kept (0.9.91): JEmuleServer logs in to its
+            // peers as an eMule client from the address it serves on.
             if let std::net::IpAddr::V4(client_v4) = new_client.ip {
-                let mut sl = state.server_list.write().await;
-                sl.retain(|s| s.ip() != &client_v4);
+                if !state.is_proven_server_ip(client_v4) {
+                    let mut sl = state.server_list.write().await;
+                    sl.retain(|s| s.ip() != &client_v4);
+                }
             }
             *client = Some(new_client.clone());
             let ident = wants_v1 || crate::server::login::ident_at_login(&new_client);
@@ -1349,7 +1376,12 @@ async fn dispatch(
                 // allowance the requester gets the protocol's own failure reply.
                 if !sess.relay.allow() {
                     state.admission.note_relay_rejected();
-                    framed.send(Frame::new(OP_CALLBACK_FAIL, vec![])).await?;
+                    framed
+                        .send(build_callback_fail(
+                            target_id,
+                            Ipv6CallbackRefusal::RateLimited,
+                        ))
+                        .await?;
                     return Ok(());
                 }
                 handle_callback_request(state, c, target_id, framed).await?;
@@ -1372,8 +1404,10 @@ async fn dispatch(
                 match (c.ipv6, probe) {
                     // A new address is dialled back like the login one (#43).
                     (Some(a), Some(_)) => {
-                        if !crate::server::ipv6_probe::mark_pending(state, c.user_hash, a) {
-                            // Same address: its verdict stands, no new dial.
+                        if !crate::server::ipv6_probe::mark_pending(state, c.user_hash, a, c.port) {
+                            // Same address, passed or still being dialled:
+                            // no new dial. After a failure it is dialled
+                            // again, within the session's dials (#60).
                             probe = None;
                         }
                     }
@@ -1384,6 +1418,9 @@ async fn dispatch(
                         state.client_ipv6.remove(&c.user_hash);
                         // Not a remove: the dial count lasts the session (#53).
                         crate::server::ipv6_probe::withdraw(state, c.user_hash);
+                        if matches!(outcome, Withdrawn) {
+                            state.ipv6_callback_optin.remove(&c.user_hash);
+                        }
                     }
                 }
                 if let Some(mut h) = state.clients.get_mut(&c.user_hash) {
@@ -1395,6 +1432,47 @@ async fn dispatch(
                 }
             }
             debug!(ip = %peer.ip(), ?outcome, "IPv6 update");
+        }
+
+        OP_IPV6_CALLBACK_REQUEST => {
+            // Issue #62: a LowID requester asks for a target to dial its IPv6.
+            let Some(c) = client.as_ref() else {
+                return Err(anyhow::anyhow!("IPV6_CALLBACK_REQUEST before login"));
+            };
+            // payload: target_id(4)
+            if frame.payload.len() >= 4 {
+                let target_id = u32::from_le_bytes([
+                    frame.payload[0],
+                    frame.payload[1],
+                    frame.payload[2],
+                    frame.payload[3],
+                ]);
+                // The same per-session allowance as the classic callback, and
+                // the same answer over it: the failure reply, so the requester
+                // goes on to the hole punch without waiting.
+                if !sess.relay.allow() {
+                    state.admission.note_relay_rejected();
+                    send_ipv6_callback_refusal(
+                        state,
+                        c,
+                        target_id,
+                        Ipv6CallbackRefusal::RateLimited,
+                        framed,
+                    )
+                    .await?;
+                    return Ok(());
+                }
+                handle_ipv6_callback_request(state, c, target_id, framed).await?;
+            }
+        }
+
+        OP_IPV6_CALLBACK_OPTIN => {
+            // Issue #62: the target says it can take OP_IPV6_CALLBACKREQUESTED.
+            let Some(c) = client.as_ref() else {
+                return Err(anyhow::anyhow!("IPV6_CALLBACK_OPTIN before login"));
+            };
+            let outcome = apply_ipv6_callback_optin(state, c, &frame.payload);
+            debug!(ip = %peer.ip(), ?outcome, "IPv6 callback opt-in");
         }
 
         OP_LOWID_HOLEPUNCH_REQUEST => {
@@ -1649,6 +1727,20 @@ mod session_end_tests {
         );
         assert!(st.clients.get(&[7; 16]).unwrap().same_session(&new));
         assert_eq!(sources(&st), 2);
+    }
+
+    /// Issue #64: once a replacement login with a new LowID is installed, the
+    /// retired ID must stop resolving immediately — before `end_session(&old)`.
+    #[test]
+    fn retired_lowid_stops_resolving_as_soon_as_replacement_logs_in() {
+        let st = state();
+        let _old = login(&st, 100, [10, 0, 0, 1], false, 1);
+        let new = login(&st, 200, [10, 0, 0, 1], false, 2);
+        // Even while the old id is still in client_id_index (before old
+        // task cleanup runs), lookup verifies the live session owns the id.
+        assert!(st.client_by_assigned_id(100).is_none());
+        let resolved = st.client_by_assigned_id(200).expect("new id resolves");
+        assert!(resolved.same_session(&new));
     }
 
     #[test]

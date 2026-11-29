@@ -578,6 +578,9 @@ pub struct ServerState {
     /// The dial-back of each client's IPv6 (issue #43): the address it is
     /// about and its verdict. Removed with the session.
     pub ipv6_probe: DashMap<UserHash, crate::server::ipv6_probe::Probe>,
+    /// Sessions that opted in to `OP_IPV6_CALLBACKREQUESTED` (issue #62). A
+    /// target gets `0x26` only if it is here. Removed with the session.
+    pub ipv6_callback_optin: dashmap::DashSet<UserHash>,
     /// This host has a route to the IPv6 internet; checked at start and in
     /// the sweep. Without it the dial-back is off.
     pub ipv6_route: std::sync::atomic::AtomicBool,
@@ -1414,10 +1417,15 @@ impl ServerState {
 
     /// Resolve a protocol-level `assigned_id` to the connected client.
     ///
-    /// O(1) against the id index instead of a walk over `clients`.
+    /// O(1) against the id index instead of a walk over `clients`. Verifies
+    /// the live session still owns `id` so a retired ID from a replaced
+    /// session cannot resolve to its replacement (issue #64).
     pub fn client_by_assigned_id(&self, id: u32) -> Option<ClientHandle> {
         let uh = *self.client_id_index.get(&id)?;
-        self.clients.get(&uh).map(|e| e.clone())
+        self.clients
+            .get(&uh)
+            .filter(|e| e.assigned_id == id)
+            .map(|e| e.clone())
     }
 
     /// Publish `id → user_hash`. Call whenever a handle enters `clients`.
@@ -1470,6 +1478,23 @@ impl ServerState {
 
     /// Have we completed (or started) an obfuscated handshake with any
     /// server at `ip`?
+    /// Has this address shown it runs an eD2k server? It answered our 0x96
+    /// with a 0x97 (an mldonkey client never answers a 0x96: it has no case
+    /// for it, see donkeyUdp.ml) or our obfuscated handshake gave its key.
+    /// Such an address stays a server when it ALSO logs in as a client, as
+    /// JEmuleServer does to search its peers.
+    pub fn is_proven_server_ip(&self, ip: std::net::Ipv4Addr) -> bool {
+        self.verified_servers.contains_key(&ip) || self.seed_server_keys.iter().any(|e| *e.key().ip() == ip)
+    }
+
+    /// Is this address in our peer list (any port)? Without waiting: `None`
+    /// while the list is being written.
+    pub fn is_listed_peer(&self, ip: std::net::IpAddr) -> Option<bool> {
+        let std::net::IpAddr::V4(v4) = ip else { return Some(false) };
+        let list = self.server_list.try_read().ok()?;
+        Some(list.iter().any(|s| *s.ip() == v4))
+    }
+
     pub fn is_gossiped_ip(&self, ip: std::net::Ipv4Addr) -> bool {
         self.seed_server_keys.iter().any(|e| *e.key().ip() == ip)
             || self.our_sent_random_parts.iter().any(|e| *e.key().ip() == ip)
@@ -1712,6 +1737,7 @@ impl ServerState {
             keyword_index: KeywordIndex::with_subtokens(cfg.limits.index_subtokens),
             client_ipv6: DashMap::new(),
             ipv6_probe: DashMap::new(),
+            ipv6_callback_optin: dashmap::DashSet::new(),
             ipv6_route: std::sync::atomic::AtomicBool::new(false),
             smart_sources: SmartSourcesCache::new(),
             offer_lane: Arc::new(tokio::sync::Semaphore::new(OFFER_JOBS)),
