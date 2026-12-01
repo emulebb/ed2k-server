@@ -25,9 +25,9 @@ Everything below is this repo's local deltas only:
   diagnostics adapters, and orchestration in the harness.
 - The fork is not an eMuleBB product or production service. Do not wire it into
   release or production campaigns without an explicit follow-up decision.
-- Upstream updates are reviewed rebases onto the selected `upstream` commit.
-  Keep the published fork as that upstream history plus the smallest practical
-  eMuleBB-owned CI/workspace overlay. The operator has standing approval to
-  rewrite the eMuleBB fork's published `master` for those rebases; use an exact
-  `--force-with-lease` against the previously observed remote tip, never plain
-  `--force`. Do not add scheduled or automatic branch synchronization.
+- Prepare upstream updates on a topic branch and integrate through an
+  operator-approved PR using a merge commit that preserves upstream ancestry
+  and published fork history. Update the CI pin to the selected official
+  upstream commit and verify that the tree differs only in the narrow
+  eMuleBB-owned CI/workspace overlay. Do not add scheduled or automatic branch
+  synchronization.
