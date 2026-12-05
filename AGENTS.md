@@ -1,7 +1,8 @@
 # Rules
 
 - Read `EMULEBB_WORKSPACE_ROOT\repos\emulebb-tooling\docs\WORKSPACE-POLICY.md`
-  first; it is authoritative for workspace-wide rules.
+  first. Follow its Workspace Operations Policy under **Managed Repositories**
+  for eD2K server build, qualification, and upstream integration rules.
 - Start from
   `EMULEBB_WORKSPACE_ROOT\repos\emulebb-tooling\docs\reference\AGENT-CHECKLIST.md`
   for the repeatable operating path.

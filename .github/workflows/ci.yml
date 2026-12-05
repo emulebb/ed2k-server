@@ -16,7 +16,7 @@ permissions:
 env:
   CARGO_TERM_COLOR: always
   RUST_BACKTRACE: 1
-  UPSTREAM_COMMIT: 26829c75580f6fdad9b2010f48780bb4cc55c6f2
+  UPSTREAM_COMMIT: 10c5ff6a561dc09e256ad3a170258b9a9739c6b6
 
 jobs:
   upstream-clean:
