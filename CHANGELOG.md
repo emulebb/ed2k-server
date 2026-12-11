@@ -4,6 +4,49 @@ Earlier releases are described in their release commit messages.
 
 ## 0.9.91
 
+### LowID hole punch over IPv6 (issue #69)
+
+- **Separate IPv6 NAT-T slot (`natt_udp6`):** Proof-form `0x9F`
+  (`OP_SERVER_NATT_KEEPALIVE`) over IPv6 (`natt_9f_proof_v6`) shares the
+  per-session monotonic counter with IPv4 and records the client's external
+  IPv6 UDP endpoint `(ipv6, port, Instant)` separately in `natt_udp6` without
+  overwriting `natt_udp_ip` or `natt_udp_ports` (cleared on logout, duplicate
+  login, and the 30-min cleanup sweep).
+- **54-byte `OP_LOWID_HOLEPUNCH_INFO` (`0x61`):** When both peers have a fresh
+  IPv6 slot, `0x61` appends `<peer_ip6 16><peer_udp6 2 LE>` at offset 36 (54
+  bytes total, zero-padding bytes `30..36` when `own_ip`/`own_udp` is absent),
+  allowing dual-stack and IPv6-only LowID pairs to hole-punch over IPv6.
+- **`ST_NATT_IPV6` (`0xA7`) announcement:** Announced as bit `0x01` in
+  `OP_SERVERIDENT` when the session has a NAT-T token and the server has IPv6
+  UDP active with a publishable `ST_IPV6`; `ST_NATT_PROOF` (`0xA9`) stays `1`
+  because deployed aMule and eMuleQt check `ST_NATT_PROOF == 1`.
+- **Obfuscated IPv6 UDP (`TCP + 12`, `TCP + 14`, `/64` key):** Added
+  `ip_obfuscate_v6` keying on the sender's `/64` prefix, bound IPv6 `TCP + 12`
+  (crypt ping) and `TCP + 14` (`portUDPobf`), returned the `/64` `ServerKey` in
+  `0x97` (both `0xA5` crypt-ping replies and extended `0x96`), and accepted
+  `0x6B`-obfuscated IPv6 datagrams (including proof-form `0x9F`).
+
+### Cross-server NAT callback: forward requester user hash (issue #68)
+
+- **Optional requester hash on foreign `0xA6`:** `lugdunum_natt::handle_foreign`
+  now reads an optional 16-byte requester user hash at `payload[9..25]` when
+  the foreign `0xA6` payload is at least 25 bytes, preserving backward
+  compatibility for 8–24 byte requests.
+- **Extension wake with hash:** For a target with the hole-punch extension
+  (`0x100000`) and a request carrying the user hash, the `0x37` / `0xA7` wake
+  is built with `body()` (27 bytes with `0x80` set in `crypt` and the
+  requester hash when both sides support the crypt layer and one asks for it,
+  else 11 bytes), letting targets obfuscate punches when both sides require
+  obfuscation. Without a requester hash `wake_body()` stays unchanged, and
+  Lugdunum-only targets still never receive a hash.
+
+### `server.met` non-empty peer filter
+
+- **Exclude empty peers from `server.met`:** `server_met::standing()` (and
+  thus `server_met::collect()` and the Peers tab `server.met` column) now
+  requires `users > 0 && files > 0` in `peer_info` alongside verification and
+  a known `ServerKey`, so empty servers are no longer exported into `server.met`.
+
 ### IPv6 dial-back refill (issue #67) and memory/audit improvements
 
 - **IPv6 dial-back refill (issue #67):** `ipv6_probe::Probe` now returns one spent

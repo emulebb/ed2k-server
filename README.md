@@ -606,9 +606,10 @@ tuning, then off again. Switched off, the table is cleared within a minute.
 
 ### `[server_met]`
 A `server.met` written from the peer list every `interval_secs`, as Lugdunum's
-`autoservlist` did: the peers on the Peers tab that are verified **and** whose
-ServerKey is known, minus `exclude`, and this server first. The Peers tab
-shows each peer's standing in a `server.met` column while `path` is set.
+`autoservlist` did: the peers on the Peers tab that are verified, whose
+ServerKey is known, **and** that report both `users > 0` and `files > 0`, minus
+`exclude`, and this server first. The Peers tab shows each peer's standing in
+a `server.met` column while `path` is set.
 
 | Key | Meaning | Apply |
 |---|---|---|
@@ -1019,11 +1020,12 @@ else the port you announced (`0xF9`, or the one in your `0x60`).
 | Opcode | Value | Direction | Payload |
 |---|---|---|---|
 | `OP_LOWID_HOLEPUNCH_REQUEST` | `0x60` | client → server (TCP) | `<target_id 4><our_udp_port 2>` |
-| `OP_LOWID_HOLEPUNCH_INFO` | `0x61` | server → both (TCP) | `<peer_ip 4><tcp 2><udp 2><userhash 16><role 1><peer_id 4><peer_crypt 1>[<own_ip 4><own_udp 2>]` |
+| `OP_LOWID_HOLEPUNCH_INFO` | `0x61` | server → both (TCP) | `<peer_ip 4><tcp 2><udp 2><userhash 16><role 1><peer_id 4><peer_crypt 1>[<own_ip 4><own_udp 2>[<peer_ip6 16><peer_udp6 2>]]` |
 | `OP_LOWID_HOLEPUNCH_FAIL` | `0x62` | server → client (TCP) | `<target_id 4><reason 1>` |
 | `OP_SERVER_NATT_KEEPALIVE` | `0x9F` | client → server (UDP) | `<userhash 16>`, or the token's proof `<userhash 16><counter 4><mac 16>` |
 | `OP_SERVERIDENT` tag `ST_NATT_TOKEN` | `0xAC`, 16 bytes | server → client (TCP) | the session's NAT-T token (since 0.9.87) |
-| `OP_SERVERIDENT` tag `ST_NATT_PROOF` | `0xA9`, u32 = 1 | server → client (TCP) | `0x9F` may carry the token's proof (since 0.9.88) |
+| `OP_SERVERIDENT` tag `ST_NATT_PROOF` | `0xA9`, u32 = 1 | server → client (TCP) | `0x9F` may carry the token's proof (since 0.9.88; kept `1` because deployed clients check `== 1`) |
+| `OP_SERVERIDENT` tag `ST_NATT_IPV6` | `0xA7`, u8 = `0x01` | server → client (TCP) | bit 0: IPv6 proof `0x9F` uses a separate IPv6 slot and feeds 54-byte `0x61` (issue #69) |
 | `OP_IDCHANGE` TCP flags bit | `0x20000` | server → client (TCP) | set when the server accepts `0x60` |
 
 To download from a LowID source **B**, send `0x60` with B's assigned id and your UDP
@@ -1052,7 +1054,28 @@ another one. A client whose UDP leaves from another public IPv4 than its TCP
 uses `own_ip` in the key of its client UDP obfuscation toward the peers it
 punches in that login (not as its public IP); a peer's own report of the
 address, where clients exchange one, replaces it for that peer. Without such
-a `0x9F` the frame stays 30 bytes. Read `own_*` only from 36 bytes or more.
+a `0x9F` (and without IPv6 endpoints below) the frame stays 30 bytes. Read
+`own_*` only from 36 bytes or more (treating all-zeros `own_*` as absent).
+
+**IPv6 UDP hole punch (issue #69).** When the server offers IPv6 on UDP
+(`network.ipv6_enabled` and a publishable `ST_IPV6` `0xAE`), `OP_SERVERIDENT`
+also carries `ST_NATT_IPV6` (`0xA7`, u8 bit `0x01`); `ST_NATT_PROOF` (`0xA9`)
+stays `1` for backward compatibility with deployed clients that check `== 1`.
+A client that sees `ST_NATT_IPV6` bit 0 may send the 36-byte proof-form `0x9F`
+to the server's `0xAE` address on UDP port `TCP + 4` (plain) or `TCP + 14`
+(`portUDPobf`, obfuscated with `0x6B`) from any IPv6 address, sharing the
+monotonic proof counter with IPv4 (`natt_9f_proof_v6`). When IPv6 is enabled,
+the server also listens on IPv6 `TCP + 12` (crypt ping) and `TCP + 14`
+(`portUDPobf`): `ServerKey` for an IPv6 sender is derived from its `/64` prefix
+and returned in both `0xA5`-obfuscated `0x97` crypt-ping replies (`TCP + 12`)
+and extended `0x96` (`0x55AA`) replies (`TCP + 4` / `TCP + 14`). An accepted
+IPv6 proof updates a separate IPv6 UDP slot (`natt_udp6`) and never moves
+`natt_udp_ip` or `natt_udp_ports`. When **both** sides of a `0x60` have
+a fresh IPv6 slot, `0x61` grows to 54 bytes by appending
+`<peer_ip6 16 (network order)><peer_udp6 2 LE>` at offset 36 (padding missing
+`own_ip`/`own_udp` at bytes 30–35 with zeros so offset 36 never moves), and
+even a pure IPv6-only pair can hole-punch without `0x62` reason 5. Both clients
+punch both IPv4 and IPv6 endpoints and dial QUIC on whichever answers first.
 **The NAT-T token and its proof (issue #40).** A `0x9F` is believed only from
 the session's own address, since a user hash is no secret. That leaves out a
 client whose carrier NAT or VPN sends its UDP out of another public IPv4 than
@@ -1199,8 +1222,8 @@ LowID). Agreed with aMule and emule-qt. Off with
 |---|---|
 | Is it offered? | `0x100000` in the UDP flags of the status reply (`0x97`, plain and obfuscated, to clients and servers) and in `ST_UDPFLAGS` at login. Lugdunum 17.15 ignores the bit |
 | Key | the status ping gives the requester this server's UDP key, `IPObfuscate(secret, requester IP)`, valid only for that address |
-| Request, requester → target's server, UDP | `0xA6` `<target_id 4><0 4>[<crypt 1>]`, server-key obfuscated, to the obfuscation UDP port. Requester id `0` marks it foreign. `crypt` (optional) is the requester's `(CT_SERVER_FLAGS >> 9) & 7`; absent means 0. The source port is the requester's endpoint |
-| Wake, server → target | the usual `0x37` (or `0xA7` when the target asked for a callback itself within 20 s): `<requester_ip><requester_udp_port><0><crypt>`, never with a hash, since the server doesn't know the requester's. No `0x61` follows a `0x37` with requester id 0: the target punches towards the requester's endpoint and waits to be dialled |
+| Request, requester → target's server, UDP | `0xA6` `<target_id 4><0 4>[<crypt 1>[<hash 16>]]`, server-key obfuscated, to the obfuscation UDP port. Requester id `0` marks it foreign. `crypt` (optional) is the requester's `(CT_SERVER_FLAGS >> 9) & 7`; absent means 0. `hash` (optional, issue #68) is the requester's 16-byte user hash. The source port is the requester's endpoint |
+| Wake, server → target | `0x37` (or `0xA7` when the target asked for a callback itself within 20 s): `<requester_ip 4><requester_udp_port 2><0 4><crypt 1>`, plus the requester's user hash (16) with `0x80` set in `crypt` when the target has the extension (`0x100000`), the request carried the hash, both sides support the crypt layer and one asks for it (issue #68); otherwise 11 bytes with no hash. No `0x61` follows a `0x37` with requester id 0: the target punches towards the requester's endpoint and waits to be dialled |
 | Answer, server → requester, UDP | only when the target has the extension: on its first `0x9F`, or after 3 s, `0xA7` `<target_ip><target_udp_port><target_id><crypt><hash 16>`, obfuscated with the requester's key, from the port the request arrived on, and resent at +1.2 s and +3 s like `0x61` (the requester ignores copies after the first). `crypt` is the target's setting, with `0x80` when both use the crypt layer and one asks for it; the hash is always there. The port is the target's fresh `0x9F` port, else the one the server would give today. **The requester dials**: it is the side that has the other's hash, which obfuscates the first QUIC Initial; both sides punch, so the path opens either way |
 
 **Requester ID 0 means foreign, everywhere.** On a server that sets
@@ -1218,7 +1241,11 @@ target's hash in the `0xA7` and obfuscates its first datagram with it (an
 obfuscated uTP dial opens with a key frame the target answers without knowing
 the requester), so a side that requires the layer only needs the other side
 to support it; the requester's setting is the crypt byte of its `0xA6`, none
-meaning none. A Lugdunum-only target dials the requester itself without its
+meaning none. When the requester includes its 16-byte user hash in `0xA6`,
+an extension target receives that hash under the same crypt rule as a
+same-server forward (both support it and one asks for it), allowing the target
+to obfuscate its punches towards the requester even when both require
+obfuscation (issue #68). A Lugdunum-only target dials the requester itself without its
 hash, so there nothing is sent when one side requires the layer (since
 0.9.87; before, that rule held for every target). Every other case gets no answer at all: an unknown, HighID, gone or
 incapable target, a plain request, a limit reached. So the path is no oracle
