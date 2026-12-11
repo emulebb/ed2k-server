@@ -915,17 +915,16 @@ async fn async_main(args: Args, cfg: Config) -> Result<()> {
         }
     }
 
-    // IPv6 UDP listener, on the main UDP port.
+    // IPv6 UDP listeners, on the main UDP port (TCP+4) plus TCP+12
+    // (crypt ping) and TCP+14 (portUDPobf) for clients that require UDP
+    // obfuscation (issue #69).
     //
-    // Without this the IPv6 story is half a story: a client reaches the server
-    // over TCP but its searches, source queries and keepalives are UDP, and
-    // those would arrive nowhere. It is also what makes the sentinel gate on
-    // that path reachable at all — that gate keys on the query's address
-    // family, and with no v6 socket no query ever has one.
-    //
-    // Only the main port. The three auxiliary ports exist for server-to-server
-    // traffic and for Lugdunum-compatible client channels, both of which carry
-    // 4-byte addresses in their payloads and have nowhere to put a v6 one.
+    // Without the main port the IPv6 story is half a story: a client reaches
+    // the server over TCP but its searches, source queries and plain
+    // keepalives are UDP, and those would arrive nowhere. It is also what
+    // makes the sentinel gate on that path reachable at all — that gate keys
+    // on the query's address family, and with no v6 socket no query ever has
+    // one. TCP+8 stays IPv4-only (server-to-server traffic).
     if cfg.network.ipv6_enabled {
         let p6 = cfg.network.udp_port();
         match UdpServer::bind_v6(Arc::clone(&cfg), Arc::clone(&state), p6, seckey).await {
@@ -934,6 +933,24 @@ async fn async_main(args: Args, cfg: Config) -> Result<()> {
             }
             Err(e) => warn!(port = p6, error = %e,
                             "IPv6 UDP listener could not bind — continuing with IPv4 only"),
+        }
+
+        let p6_s2s_obf = cfg.network.tcp_port.wrapping_add(12);
+        match UdpServer::bind_v6(Arc::clone(&cfg), Arc::clone(&state), p6_s2s_obf, seckey).await {
+            Ok(srv) => {
+                tokio::spawn(async move { srv.run().await });
+            }
+            Err(e) => warn!(port = p6_s2s_obf, error = %e,
+                            "IPv6 UDP obfping listener (TCP+12) could not bind"),
+        }
+
+        let p6_obf = cfg.network.tcp_port.wrapping_add(14);
+        match UdpServer::bind_v6(Arc::clone(&cfg), Arc::clone(&state), p6_obf, seckey).await {
+            Ok(srv) => {
+                tokio::spawn(async move { srv.run().await });
+            }
+            Err(e) => warn!(port = p6_obf, error = %e,
+                            "IPv6 portUDPobf listener (TCP+14) could not bind"),
         }
     }
 
@@ -1059,6 +1076,9 @@ async fn async_main(args: Args, cfg: Config) -> Result<()> {
                 state_clean
                     .natt_udp_ports
                     .retain(|_, (_, ts)| ts.elapsed() < OBSERVED_PORT_TTL);
+                state_clean
+                    .natt_udp6
+                    .retain(|_, (_, _, ts)| ts.elapsed() < OBSERVED_PORT_TTL);
                 // Entries of sessions that ended without the normal logout
                 // path, and waiters whose coordination timed out.
                 state_clean
@@ -1877,7 +1897,7 @@ async fn async_main(args: Args, cfg: Config) -> Result<()> {
                     }
                     warned_excludes = Some(sm.exclude.clone());
                     match server_met::collect(&state_sm).await {
-                        None => warn!("server.met not written: no peer is verified with a known ServerKey; the previous file stays"),
+                        None => warn!("server.met not written: no peer is verified with a known ServerKey and non-zero users/files; the previous file stays"),
                         Some(entries) => {
                             let bytes = server_met::build(&entries);
                             let dest = server_met::target(&sm.path);
